@@ -1,0 +1,1859 @@
+# ============================================================
+# 0. LIBRARIES
+# ============================================================
+
+suppressPackageStartupMessages({
+  
+  library(DESeq2)
+  library(ggplot2)
+  library(pheatmap)
+  library(org.Hs.eg.db)
+  library(AnnotationDbi)
+  library(RColorBrewer)
+  library(dplyr)
+  library(tidyr)
+  library(patchwork)
+  library(msigdbr)
+  library(clusterProfiler)
+  library(enrichplot)
+  library(grid)
+})
+
+HAS_APEGLM <- requireNamespace("apeglm", quietly = TRUE)
+
+set.seed(42)
+
+# ============================================================
+# 1. OUTPUT DIRECTORIES
+# ============================================================
+
+if (!file.exists("counts.txt")) {
+  stop("counts.txt not found in: ", getwd())
+}
+
+dir.create("Results", showWarnings = FALSE)
+dir.create("Results/DEG", showWarnings = FALSE)
+dir.create("Results/QC", showWarnings = FALSE)
+dir.create("Results/Plots", showWarnings = FALSE)
+dir.create("Results/GSEA", showWarnings = FALSE)
+dir.create("Results/ORA", showWarnings = FALSE)
+dir.create("Results/Metabolism", showWarnings = FALSE)
+
+OUT <- "Results"
+
+
+# ============================================================
+# 2. LOAD FEATURECOUNTS DATA
+# ============================================================
+
+fc <- read.delim(
+  "counts.txt",
+  comment.char = "#",
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+
+if (anyDuplicated(fc$Geneid)) {
+  stop("Duplicate Geneids detected.")
+}
+
+if (ncol(fc) < 7) {
+  stop("Invalid featureCounts format.")
+}
+
+rownames(fc) <- fc$Geneid
+
+gene_lengths <- as.numeric(fc$Length)
+
+counts <- as.matrix(fc[, 7:ncol(fc), drop = FALSE])
+storage.mode(counts) <- "numeric"
+
+expected_samples <- c(
+  "Al1", "Al2",
+  "Al3", "Al4",
+  "Al5", "Al6"
+)
+
+if (ncol(counts) != 6) {
+  stop("Expected exactly 6 samples.")
+}
+
+if (any(!is.finite(counts)) ||
+    any(counts < 0) ||
+    any(abs(counts - round(counts)) > 1e-6)) {
+  stop("Counts must be finite, non-negative integer counts.")
+}
+
+if (any(!is.finite(gene_lengths)) ||
+    any(gene_lengths <= 0)) {
+  stop("Invalid gene lengths.")
+}
+
+colnames(counts) <- expected_samples
+storage.mode(counts) <- "integer"
+
+cat("Count matrix:", nrow(counts), "genes x",
+    ncol(counts), "samples\n")
+
+
+# ============================================================
+# 3. TPM CALCULATION
+# ============================================================
+
+rpk <- sweep(
+  counts,
+  1,
+  gene_lengths / 1000,
+  "/"
+)
+
+tpm <- sweep(
+  rpk,
+  2,
+  colSums(rpk),
+  "/"
+) * 1e6
+
+write.csv(
+  tpm,
+  file.path(OUT, "TPM_all_genes.csv")
+)
+
+cat("\nTPM column sums:\n")
+print(colSums(tpm))
+
+cat("\nGenes with TPM > 1:\n")
+print(colSums(tpm > 1))
+
+
+# ============================================================
+# 4. EXPERIMENTAL DESIGN
+# ============================================================
+
+coldata <- data.frame(
+  row.names = expected_samples,
+  
+  condition = factor(
+    c(
+      "Activated_T", "Activated_T",
+      "Mesothelin_CAR_T", "Mesothelin_CAR_T",
+      "Bispecific_CAR_T", "Bispecific_CAR_T"
+    ),
+    
+    levels = c(
+      "Activated_T",
+      "Mesothelin_CAR_T",
+      "Bispecific_CAR_T"
+    )
+  ),
+  
+  replicate = factor(c(1, 2, 1, 2, 1, 2))
+)
+
+stopifnot(
+  all(colnames(counts) == rownames(coldata))
+)
+
+write.csv(
+  coldata,
+  file.path(OUT, "sample_metadata.csv")
+)
+
+
+# ============================================================
+# 5. DESEQ2 DIFFERENTIAL EXPRESSION
+# ============================================================
+
+dds <- DESeqDataSetFromMatrix(
+  countData = counts,
+  colData = coldata,
+  design = ~ condition
+)
+
+# Low-count filtering
+keep <- rowSums(counts(dds) >= 10) >= 2
+
+dds <- dds[keep, ]
+
+cat("\nGenes retained:", nrow(dds), "\n")
+
+dds <- DESeq(dds)
+
+print(resultsNames(dds))
+
+norm_counts <- counts(
+  dds,
+  normalized = TRUE
+)
+
+write.csv(
+  norm_counts,
+  file.path(OUT, "normalized_counts.csv")
+)
+
+saveRDS(
+  dds,
+  file.path(OUT, "dds.rds")
+)
+
+
+# ============================================================
+# 6. VST, PCA AND SAMPLE DISTANCE
+# ============================================================
+
+vsd <- vst(
+  dds,
+  blind = FALSE
+)
+
+saveRDS(
+  vsd,
+  file.path(OUT, "vsd.rds")
+)
+
+# ---------- PCA ----------
+
+pca_data <- plotPCA(
+  vsd,
+  intgroup = "condition",
+  returnData = TRUE
+)
+
+pct <- round(
+  100 * attr(pca_data, "percentVar")
+)
+
+p_pca <- ggplot(
+  pca_data,
+  aes(
+    PC1,
+    PC2,
+    color = condition
+  )
+) +
+  geom_point(
+    size = 4,
+    alpha = 0.9
+  ) +
+  stat_ellipse(
+    aes(group = condition),
+    level = 0.90,
+    linewidth = 0.7,
+    linetype = 2,
+    show.legend = FALSE
+  ) +
+  labs(
+    title = "PCA of CAR-T RNA-seq samples",
+    x = paste0("PC1 (", pct[1], "%)"),
+    y = paste0("PC2 (", pct[2], "%)"),
+    color = "Condition"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      hjust = 0.5
+    ),
+    legend.position = "right"
+  )
+
+ggsave(
+  file.path(OUT, "Plots/PCA_plot.pdf"),
+  p_pca,
+  width = 7,
+  height = 6
+)
+
+# ---------- Sample distance ----------
+
+sample_dist <- dist(
+  t(assay(vsd))
+)
+
+dist_mat <- as.matrix(sample_dist)
+
+rownames(dist_mat) <- colnames(vsd)
+colnames(dist_mat) <- colnames(vsd)
+
+annotation <- data.frame(
+  Condition = coldata$condition
+)
+
+rownames(annotation) <- rownames(coldata)
+
+pdf(
+  file.path(OUT, "QC/Sample_distance_heatmap.pdf"),
+  width = 7,
+  height = 6
+)
+
+pheatmap(
+  dist_mat,
+  annotation_col = annotation,
+  annotation_row = annotation,
+  clustering_distance_rows = sample_dist,
+  clustering_distance_cols = sample_dist,
+  color = colorRampPalette(
+    rev(brewer.pal(9, "Blues"))
+  )(100),
+  main = "Sample-to-sample distances",
+  border_color = NA
+)
+
+dev.off()
+
+
+# ---------- Highly variable genes heatmap ----------
+
+vsd_mat <- assay(vsd)
+
+gene_vars <- apply(
+  vsd_mat,
+  1,
+  var
+)
+
+top_variable <- names(
+  sort(
+    gene_vars,
+    decreasing = TRUE
+  )
+)[1:min(50, length(gene_vars))]
+
+pdf(
+  file.path(OUT, "QC/Top_variable_genes_heatmap.pdf"),
+  width = 9,
+  height = 10
+)
+
+pheatmap(
+  vsd_mat[top_variable, , drop = FALSE],
+  scale = "row",
+  annotation_col = annotation,
+  show_rownames = FALSE,
+  border_color = NA,
+  color = colorRampPalette(
+    rev(brewer.pal(9, "RdBu"))
+  )(100),
+  main = "Top 50 variable genes"
+)
+
+dev.off()
+
+
+# ============================================================
+# 7. ENSEMBL ID MAPPING
+# ============================================================
+
+map_annotation <- function(
+    ens_ids,
+    column = "SYMBOL"
+) {
+  
+  clean_ids <- sub(
+    "\\..*$",
+    "",
+    ens_ids
+  )
+  
+  known <- intersect(
+    unique(clean_ids),
+    keys(
+      org.Hs.eg.db,
+      keytype = "ENSEMBL"
+    )
+  )
+  
+  output <- setNames(
+    rep(NA_character_, length(clean_ids)),
+    clean_ids
+  )
+  
+  if (length(known) > 0) {
+    
+    mapped <- suppressMessages(
+      mapIds(
+        org.Hs.eg.db,
+        keys = known,
+        column = column,
+        keytype = "ENSEMBL",
+        multiVals = "first"
+      )
+    )
+    
+    output[names(mapped)] <- as.character(mapped)
+  }
+  
+  unname(output[clean_ids])
+}
+
+map_symbols <- function(x) {
+  map_annotation(x, "SYMBOL")
+}
+
+map_entrez <- function(x) {
+  map_annotation(x, "ENTREZID")
+}
+
+
+# ============================================================
+# 8. DIFFERENTIAL EXPRESSION CONTRASTS
+# ============================================================
+
+contrasts <- list(
+  
+  Bispecific_vs_Activated = c(
+    "condition",
+    "Bispecific_CAR_T",
+    "Activated_T"
+  ),
+  
+  Mesothelin_vs_Activated = c(
+    "condition",
+    "Mesothelin_CAR_T",
+    "Activated_T"
+  ),
+  
+  Bispecific_vs_Mesothelin = c(
+    "condition",
+    "Bispecific_CAR_T",
+    "Mesothelin_CAR_T"
+  )
+)
+
+coef_map <- c(
+  
+  Bispecific_vs_Activated =
+    "condition_Bispecific_CAR_T_vs_Activated_T",
+  
+  Mesothelin_vs_Activated =
+    "condition_Mesothelin_CAR_T_vs_Activated_T"
+)
+
+all_res <- list()
+
+for (nm in names(contrasts)) {
+  
+  cat("\nProcessing:", nm, "\n")
+  
+  # Original unshrunken DESeq2 results
+  res_raw <- results(
+    dds,
+    contrast = contrasts[[nm]]
+  )
+  
+  # Preserve the original Wald statistics and p-values.
+  raw_df <- as.data.frame(res_raw)
+  
+  # LFC shrinkage
+  if (
+    HAS_APEGLM &&
+    nm %in% names(coef_map) &&
+    coef_map[[nm]] %in% resultsNames(dds)
+  ) {
+    
+    res_shrunk <- lfcShrink(
+      dds,
+      coef = coef_map[[nm]],
+      type = "apeglm",
+      res = res_raw
+    )
+    
+    cat("Using apeglm:", nm, "\n")
+    
+  } else {
+    
+    res_shrunk <- lfcShrink(
+      dds,
+      contrast = contrasts[[nm]],
+      type = "normal",
+      res = res_raw
+    )
+    
+    cat("Using normal shrinkage:", nm, "\n")
+  }
+  
+  res_df <- as.data.frame(res_shrunk)
+  
+  # Preserve raw inferential statistics
+  res_df$stat <- raw_df$stat
+  res_df$pvalue <- raw_df$pvalue
+  res_df$padj <- raw_df$padj
+  
+  res_df$gene_id <- rownames(res_df)
+  
+  res_df$symbol <- map_symbols(
+    res_df$gene_id
+  )
+  
+  res_df$entrez_id <- map_entrez(
+    res_df$gene_id
+  )
+  
+  wanted <- c(
+    "gene_id",
+    "symbol",
+    "entrez_id",
+    "baseMean",
+    "log2FoldChange",
+    "lfcSE",
+    "stat",
+    "pvalue",
+    "padj"
+  )
+  
+  res_df <- res_df[
+    ,
+    intersect(wanted, colnames(res_df)),
+    drop = FALSE
+  ]
+  
+  write.csv(
+    res_df,
+    file.path(
+      OUT,
+      "DEG",
+      paste0("DE_", nm, ".csv")
+    ),
+    row.names = FALSE
+  )
+  
+  all_res[[nm]] <- res_df
+  
+  cat(
+    "Upregulated:",
+    sum(
+      res_df$padj < 0.05 &
+        res_df$log2FoldChange > 0.5,
+      na.rm = TRUE
+    ),
+    "\n"
+  )
+  
+  cat(
+    "Downregulated:",
+    sum(
+      res_df$padj < 0.05 &
+        res_df$log2FoldChange < -0.5,
+      na.rm = TRUE
+    ),
+    "\n"
+  )
+}
+
+
+# ============================================================
+# 9. COMBINED DEG RESULTS
+# ============================================================
+
+combined <- Reduce(
+  
+  function(x, y) {
+    merge(
+      x,
+      y,
+      by = "gene_id",
+      all = TRUE
+    )
+  },
+  
+  lapply(
+    names(all_res),
+    function(nm) {
+      
+      df <- all_res[[nm]][
+        ,
+        c(
+          "gene_id",
+          "symbol",
+          "log2FoldChange",
+          "padj"
+        )
+      ]
+      
+      names(df)[3:4] <- paste0(
+        c("log2FoldChange_", "padj_"),
+        nm
+      )
+      
+      df
+    }
+  )
+)
+
+write.csv(
+  combined,
+  file.path(OUT, "DEG/DE_all_contrasts.csv"),
+  row.names = FALSE
+)
+
+
+# ============================================================
+# 10. VOLCANO PLOTS
+# ============================================================
+
+plot_volcano <- function(
+    df,
+    comparison
+) {
+  
+  df <- df %>%
+    filter(
+      !is.na(padj),
+      is.finite(log2FoldChange)
+    ) %>%
+    mutate(
+      
+      significance = case_when(
+        
+        padj < 0.05 &
+          log2FoldChange > 0.5 ~ "Upregulated",
+        
+        padj < 0.05 &
+          log2FoldChange < -0.5 ~ "Downregulated",
+        
+        TRUE ~ "Not significant"
+      ),
+      
+      neg_log10_padj = -log10(
+        pmax(
+          padj,
+          .Machine$double.xmin
+        )
+      )
+    )
+  
+  ggplot(
+    df,
+    aes(
+      x = log2FoldChange,
+      y = neg_log10_padj,
+      color = significance
+    )
+  ) +
+    
+    geom_point(
+      alpha = 0.65,
+      size = 1.3
+    ) +
+    
+    scale_color_manual(
+      values = c(
+        Upregulated = "#D73027",
+        Downregulated = "#4575B4",
+        `Not significant` = "grey75"
+      )
+    ) +
+    
+    geom_vline(
+      xintercept = c(-1, 1),
+      linetype = "dashed",
+      color = "black"
+    ) +
+    
+    geom_hline(
+      yintercept = -log10(0.05),
+      linetype = "dashed",
+      color = "black"
+    ) +
+    
+    labs(
+      title = comparison,
+      x = "Shrunken log2 fold change",
+      y = "-log10 adjusted P-value",
+      color = "Expression"
+    ) +
+    
+    theme_bw(base_size = 12) +
+    
+    theme(
+      plot.title = element_text(
+        face = "bold",
+        hjust = 0.5
+      ),
+      legend.position = "bottom"
+    )
+}
+
+volcano_list <- lapply(
+  names(all_res),
+  function(nm) {
+    plot_volcano(
+      all_res[[nm]],
+      nm
+    )
+  }
+)
+
+names(volcano_list) <- names(all_res)
+
+volcano_combined <- wrap_plots(
+  volcano_list,
+  nrow = 1
+)
+
+ggsave(
+  file.path(OUT, "Plots/Volcano_all_comparisons.pdf"),
+  volcano_combined,
+  width = 15,
+  height = 5
+)
+
+for (nm in names(volcano_list)) {
+  
+  ggsave(
+    file.path(
+      OUT,
+      "Plots",
+      paste0("Volcano_", nm, ".pdf")
+    ),
+    volcano_list[[nm]],
+    width = 7,
+    height = 6
+  )
+}
+
+
+# ============================================================
+# 11. DEG HEATMAPS FOR EACH CONTRAST
+# ============================================================
+
+for (nm in names(all_res)) {
+  
+  df <- all_res[[nm]]
+  
+  significant <- df %>%
+    filter(
+      !is.na(padj),
+      padj < 0.05,
+      abs(log2FoldChange) > 0.5
+    ) %>%
+    arrange(padj)
+  
+  if (nrow(significant) == 0) {
+    message("No significant DEGs for heatmap: ", nm)
+    next
+  }
+  
+  selected_ids <- significant$gene_id[
+    1:min(50, nrow(significant))
+  ]
+  
+  clean_ids <- sub(
+    "\\..*$",
+    "",
+    selected_ids
+  )
+  
+  row_idx <- match(
+    clean_ids,
+    sub("\\..*$", "", rownames(vsd_mat))
+  )
+  
+  row_idx <- row_idx[!is.na(row_idx)]
+  
+  if (length(row_idx) == 0) next
+  
+  mat <- vsd_mat[row_idx, , drop = FALSE]
+  
+  # ---- use gene symbols for row labels ----
+  row_syms <- map_symbols(rownames(mat))
+  row_syms[is.na(row_syms) | row_syms == ""] <- rownames(mat)[is.na(row_syms) | row_syms == ""]
+  rownames(mat) <- make.unique(row_syms)
+  
+  pdf(
+    file.path(
+      OUT,
+      "Plots",
+      paste0("DEG_heatmap_", nm, ".pdf")
+    ),
+    width = 9,
+    height = 10
+  )
+  
+  pheatmap(
+    mat,
+    scale = "row",
+    annotation_col = annotation,
+    show_rownames = TRUE,
+    fontsize_row = 6,
+    border_color = NA,
+    main = paste("Top DEGs:", nm)
+  )
+  
+  dev.off()
+}
+
+
+# ============================================================
+# 12. ADVANCED PATHWAY ANALYSIS AND GSEA
+# ============================================================
+
+
+# ------------------------------------------------------------
+# 12A. HALLMARK GENE SETS
+# ------------------------------------------------------------
+
+if ("collection" %in% names(formals(msigdbr))) {
+  
+  msig_h <- msigdbr(
+    species = "Homo sapiens",
+    collection = "H"
+  )
+  
+} else {
+  
+  msig_h <- msigdbr(
+    species = "Homo sapiens",
+    category = "H"
+  )
+}
+
+hallmark_t2g <- msig_h %>%
+  select(
+    gs_name,
+    gene_symbol
+  ) %>%
+  distinct()
+
+
+# ------------------------------------------------------------
+# 12B. METABOLISM HALLMARK PATHWAYS
+# ------------------------------------------------------------
+
+metabolism_pathways <- c(
+  
+  "HALLMARK_GLYCOLYSIS",
+  
+  "HALLMARK_OXIDATIVE_PHOSPHORYLATION",
+  
+  "HALLMARK_FATTY_ACID_METABOLISM",
+  
+  "HALLMARK_CHOLESTEROL_HOMEOSTASIS",
+  
+  "HALLMARK_BILE_ACID_METABOLISM",
+  
+  "HALLMARK_HEME_METABOLISM",
+  
+  "HALLMARK_XENOBIOTIC_METABOLISM",
+  
+  "HALLMARK_MTORC1_SIGNALING"
+)
+
+metabolism_t2g <- hallmark_t2g %>%
+  filter(
+    gs_name %in% metabolism_pathways
+  )
+
+write.csv(
+  metabolism_t2g,
+  file.path(
+    OUT,
+    "Metabolism/Metabolism_gene_sets.csv"
+  ),
+  row.names = FALSE
+)
+
+
+# ------------------------------------------------------------
+# 12B-2. CELL CYCLE HALLMARK PATHWAYS
+# ------------------------------------------------------------
+
+cell_cycle_pathways <- c(
+  "HALLMARK_G2M_CHECKPOINT",
+  "HALLMARK_E2F_TARGETS",
+  "HALLMARK_MYC_TARGETS_V1",
+  "HALLMARK_MYC_TARGETS_V2",
+  "HALLMARK_MITOTIC_SPINDLE"
+)
+
+cell_cycle_t2g <- hallmark_t2g %>%
+  filter(
+    gs_name %in% cell_cycle_pathways
+  )
+
+write.csv(
+  cell_cycle_t2g,
+  file.path(
+    OUT,
+    "GSEA/CellCycle_gene_sets.csv"
+  ),
+  row.names = FALSE
+)
+
+
+# ------------------------------------------------------------
+# 12C. CREATE RANKED GENE LIST
+# ------------------------------------------------------------
+
+# IMPORTANT:
+# GSEA uses the unshrunken DESeq2 Wald statistic.
+# One representative Ensembl gene per symbol is retained.
+# The gene with the largest absolute Wald statistic is selected.
+
+make_ranked_genes <- function(df) {
+  
+  clean <- df %>%
+    filter(
+      !is.na(symbol),
+      symbol != "",
+      !is.na(stat),
+      is.finite(stat)
+    ) %>%
+    
+    group_by(symbol) %>%
+    
+    slice_max(
+      order_by = abs(stat),
+      n = 1,
+      with_ties = FALSE
+    ) %>%
+    
+    ungroup() %>%
+    
+    arrange(
+      desc(stat)
+    )
+  
+  ranks <- clean$stat
+  
+  names(ranks) <- clean$symbol
+  
+  ranks <- sort(
+    ranks,
+    decreasing = TRUE
+  )
+  
+  ranks
+}
+
+
+# ------------------------------------------------------------
+# 12D. CREATE ENTREZ RANKED LIST
+# ------------------------------------------------------------
+
+make_entrez_ranked <- function(df) {
+  
+  clean <- df %>%
+    filter(
+      !is.na(entrez_id),
+      entrez_id != "",
+      !is.na(stat),
+      is.finite(stat)
+    ) %>%
+    
+    group_by(entrez_id) %>%
+    
+    slice_max(
+      order_by = abs(stat),
+      n = 1,
+      with_ties = FALSE
+    ) %>%
+    
+    ungroup() %>%
+    
+    arrange(
+      desc(stat)
+    )
+  
+  ranks <- clean$stat
+  
+  names(ranks) <- clean$entrez_id
+  
+  ranks <- sort(
+    ranks,
+    decreasing = TRUE
+  )
+  
+  ranks
+}
+
+
+# ------------------------------------------------------------
+# 12E. SAFE ENRICHMENT TABLE EXPORT
+# ------------------------------------------------------------
+
+save_enrichment <- function(
+    object,
+    filename
+) {
+  
+  if (is.null(object)) return(invisible(NULL))
+  
+  result_df <- as.data.frame(object)
+  
+  write.csv(
+    result_df,
+    filename,
+    row.names = FALSE
+  )
+  
+  invisible(result_df)
+}
+
+
+# ------------------------------------------------------------
+# 12F. SAFE ENRICHMENT DOTPLOT (NES appended to labels)
+# ------------------------------------------------------------
+
+save_dotplot <- function(
+    object,
+    filename,
+    title
+) {
+  
+  if (is.null(object)) return(invisible(NULL))
+  
+  result_df <- as.data.frame(object)
+  
+  if (nrow(result_df) == 0) {
+    message("No enrichment terms: ", title)
+    return(invisible(NULL))
+  }
+  
+  # --- append NES to descriptions for the y-axis ---
+  if ("NES" %in% colnames(result_df)) {
+    result_df$Description <- paste0(
+      result_df$Description,
+      " (NES = ", round(result_df$NES, 2), ")"
+    )
+    object@result$Description <- result_df$Description
+  }
+  
+  p <- enrichplot::dotplot(
+    object,
+    showCategory = 20,
+    font.size = 10
+  ) +
+    ggtitle(title) +
+    theme_bw(base_size = 11) +
+    theme(
+      plot.title = element_text(
+        face = "bold",
+        hjust = 0.5
+      )
+    )
+  
+  ggsave(
+    filename,
+    p,
+    width = 4,
+    height = 5
+  )
+  
+  invisible(p)
+}
+
+
+# ------------------------------------------------------------
+# 12G. HALLMARK GSEA
+# ------------------------------------------------------------
+
+gsea_hallmark <- list()
+
+gsea_metabolism <- list()
+
+gsea_cell_cycle <- list()
+
+gsea_go <- list()
+
+gsea_kegg <- list()
+
+ora_go <- list()
+
+ora_kegg <- list()
+
+
+for (nm in names(all_res)) {
+  
+  cat("\n====================================\n")
+  cat("PATHWAY ANALYSIS:", nm, "\n")
+  cat("====================================\n")
+  
+  df <- all_res[[nm]]
+  
+  # Ranked gene lists
+  gene_list <- make_ranked_genes(df)
+  
+  entrez_list <- make_entrez_ranked(df)
+  
+  if (length(gene_list) < 10) {
+    warning("Insufficient ranked symbols for: ", nm)
+    next
+  }
+  
+  
+  # ----------------------------------------------------------
+  # A. COMPLETE HALLMARK GSEA
+  # ----------------------------------------------------------
+  
+  hallmark_obj <- tryCatch(
+    
+    clusterProfiler::GSEA(
+      
+      geneList = gene_list,
+      
+      TERM2GENE = hallmark_t2g,
+      
+      minGSSize = 10,
+      
+      maxGSSize = 500,
+      
+      pvalueCutoff = 1,
+      
+      pAdjustMethod = "BH",
+      
+      eps = 0,
+      
+      verbose = FALSE
+    ),
+    
+    error = function(e) {
+      message("Hallmark GSEA failed: ", e$message)
+      NULL
+    }
+  )
+  
+  gsea_hallmark[[nm]] <- hallmark_obj
+  
+  if (!is.null(hallmark_obj)) {
+    
+    save_enrichment(
+      hallmark_obj,
+      file.path(
+        OUT,
+        "GSEA",
+        paste0("Hallmark_GSEA_", nm, ".csv")
+      )
+    )
+    
+    save_dotplot(
+      hallmark_obj,
+      file.path(
+        OUT,
+        "GSEA",
+        paste0("Hallmark_GSEA_dotplot_", nm, ".pdf")
+      ),
+      paste("Hallmark GSEA:", nm)
+    )
+    
+    # --- multi-page PDF of all Hallmark curves with NES ---
+    pdf(
+      file.path(
+        OUT,
+        "GSEA",
+        paste0("Hallmark_gseaplot2_", nm, ".pdf")
+      ),
+      width = 5,
+      height = 4
+    )
+    
+    hallmark_ids <- hallmark_obj@result$ID
+    
+    if (length(hallmark_ids) > 0) {
+      
+      for (pathway in hallmark_ids) {
+        
+        nes_val <- hallmark_obj@result$NES[
+          hallmark_obj@result$ID == pathway
+        ]
+        nes_label <- if (length(nes_val) > 0 && !is.na(nes_val)) {
+          paste0(" (NES = ", round(nes_val, 2), ")")
+        } else {
+          ""
+        }
+        
+        p <- enrichplot::gseaplot2(
+          hallmark_obj,
+          geneSetID = pathway,
+          title = paste0(pathway, nes_label),
+          subplots = 1:3,
+          pvalue_table = TRUE
+        )
+        
+        print(p)
+      }
+      
+    } else {
+      
+      grid::grid.newpage()
+      grid::grid.text(
+        "No Hallmark pathways found",
+        gp = grid::gpar(fontsize = 14)
+      )
+    }
+    
+    dev.off()
+  }
+  
+  
+  # ----------------------------------------------------------
+  # B. METABOLISM-SPECIFIC GSEA
+  # ----------------------------------------------------------
+  
+  metabolism_obj <- tryCatch(
+    
+    clusterProfiler::GSEA(
+      
+      geneList = gene_list,
+      
+      TERM2GENE = metabolism_t2g,
+      
+      minGSSize = 10,
+      
+      maxGSSize = 500,
+      
+      pvalueCutoff = 1,
+      
+      pAdjustMethod = "BH",
+      
+      eps = 0,
+      
+      verbose = FALSE
+    ),
+    
+    error = function(e) {
+      message("Metabolism GSEA failed: ", e$message)
+      NULL
+    }
+  )
+  
+  gsea_metabolism[[nm]] <- metabolism_obj
+  
+  if (!is.null(metabolism_obj)) {
+    
+    save_enrichment(
+      metabolism_obj,
+      file.path(
+        OUT,
+        "Metabolism",
+        paste0("GSEA_Metabolism_", nm, ".csv")
+      )
+    )
+    
+    save_dotplot(
+      metabolism_obj,
+      file.path(
+        OUT,
+        "Metabolism",
+        paste0("Metabolism_dotplot_", nm, ".pdf")
+      ),
+      paste("Metabolism GSEA:", nm)
+    )
+    
+    # --- multi-page PDF of metabolism curves with NES ---
+    pdf(
+      file.path(
+        OUT,
+        "Metabolism",
+        paste0("Metabolism_gseaplot2_", nm, ".pdf")
+      ),
+      width = 5,
+      height = 4
+    )
+    
+    pathway_ids <- intersect(
+      metabolism_pathways,
+      metabolism_obj@result$ID
+    )
+    
+    if (length(pathway_ids) > 0) {
+      
+      for (pathway in pathway_ids) {
+        
+        nes_val <- metabolism_obj@result$NES[
+          metabolism_obj@result$ID == pathway
+        ]
+        nes_label <- if (length(nes_val) > 0 && !is.na(nes_val)) {
+          paste0(" (NES = ", round(nes_val, 2), ")")
+        } else {
+          ""
+        }
+        
+        p <- enrichplot::gseaplot2(
+          metabolism_obj,
+          geneSetID = pathway,
+          title = paste0(pathway, nes_label),
+          subplots = 1:3,
+          pvalue_table = TRUE
+        )
+        
+        print(p)
+      }
+      
+    } else {
+      
+      grid::grid.newpage()
+      
+      grid::grid.text(
+        "No matching metabolism pathways found",
+        gp = grid::gpar(fontsize = 14)
+      )
+    }
+    
+    dev.off()
+  }
+  
+  
+  # ----------------------------------------------------------
+  # B-2. CELL CYCLE–SPECIFIC GSEA
+  # ----------------------------------------------------------
+  
+  cell_cycle_obj <- tryCatch(
+    
+    clusterProfiler::GSEA(
+      
+      geneList = gene_list,
+      
+      TERM2GENE = cell_cycle_t2g,
+      
+      minGSSize = 10,
+      
+      maxGSSize = 500,
+      
+      pvalueCutoff = 1,
+      
+      pAdjustMethod = "BH",
+      
+      eps = 0,
+      
+      verbose = FALSE
+    ),
+    
+    error = function(e) {
+      message("Cell cycle GSEA failed: ", e$message)
+      NULL
+    }
+  )
+  
+  gsea_cell_cycle[[nm]] <- cell_cycle_obj
+  
+  if (!is.null(cell_cycle_obj)) {
+    
+    save_enrichment(
+      cell_cycle_obj,
+      file.path(
+        OUT,
+        "GSEA",
+        paste0("GSEA_CellCycle_", nm, ".csv")
+      )
+    )
+    
+    save_dotplot(
+      cell_cycle_obj,
+      file.path(
+        OUT,
+        "GSEA",
+        paste0("CellCycle_dotplot_", nm, ".pdf")
+      ),
+      paste("Cell cycle GSEA:", nm)
+    )
+    
+    # --- Multi-page PDF of cell cycle enrichment curves with NES ---
+    pdf(
+      file.path(
+        OUT,
+        "GSEA",
+        paste0("CellCycle_gseaplot2_", nm, ".pdf")
+      ),
+      width = 5,
+      height = 4
+    )
+    
+    pathway_ids <- intersect(
+      cell_cycle_pathways,
+      cell_cycle_obj@result$ID
+    )
+    
+    if (length(pathway_ids) > 0) {
+      
+      for (pathway in pathway_ids) {
+        
+        nes_val <- cell_cycle_obj@result$NES[
+          cell_cycle_obj@result$ID == pathway
+        ]
+        nes_label <- if (length(nes_val) > 0 && !is.na(nes_val)) {
+          paste0(" (NES = ", round(nes_val, 2), ")")
+        } else {
+          ""
+        }
+        
+        p <- enrichplot::gseaplot2(
+          cell_cycle_obj,
+          geneSetID = pathway,
+          title = paste0(pathway, nes_label),
+          subplots = 1:3,
+          pvalue_table = TRUE
+        )
+        
+        print(p)
+      }
+      
+    } else {
+      
+      grid::grid.newpage()
+      grid::grid.text(
+        "No matching cell cycle pathways found",
+        gp = grid::gpar(fontsize = 14)
+      )
+    }
+    
+    dev.off()
+    
+    # --- Combined multi-pathway enrichment curve plot ---
+    combined_ids <- intersect(
+      cell_cycle_pathways,
+      cell_cycle_obj@result$ID
+    )
+    
+    if (length(combined_ids) >= 2) {
+      
+      p_combined <- enrichplot::gseaplot2(
+        cell_cycle_obj,
+        geneSetID = combined_ids,
+        title = paste0("Cell cycle GSEA: ", nm),
+        subplots = 1:2,
+        pvalue_table = TRUE,
+        ES_geom = "line"
+      )
+      
+      ggsave(
+        file.path(
+          OUT,
+          "GSEA",
+          paste0("CellCycle_gseaplot2_combined_", nm, ".pdf")
+        ),
+        p_combined,
+        width = 9,
+        height = 6
+      )
+    }
+  }
+  
+  
+  # ----------------------------------------------------------
+  # C. GO BIOLOGICAL PROCESS GSEA
+  # ----------------------------------------------------------
+  
+  if (length(entrez_list) >= 10) {
+    
+    go_obj <- tryCatch(
+      
+      clusterProfiler::gseGO(
+        
+        geneList = entrez_list,
+        
+        OrgDb = org.Hs.eg.db,
+        
+        keyType = "ENTREZID",
+        
+        ont = "BP",
+        
+        minGSSize = 10,
+        
+        maxGSSize = 500,
+        
+        pvalueCutoff = 1,
+        
+        pAdjustMethod = "BH",
+        
+        eps = 0,
+        
+        verbose = FALSE
+      ),
+      
+      error = function(e) {
+        message("GO GSEA failed: ", e$message)
+        NULL
+      }
+    )
+    
+    gsea_go[[nm]] <- go_obj
+    
+    if (!is.null(go_obj)) {
+      
+      save_enrichment(
+        go_obj,
+        file.path(
+          OUT,
+          "GSEA",
+          paste0("GO_BP_GSEA_", nm, ".csv")
+        )
+      )
+      
+      save_dotplot(
+        go_obj,
+        file.path(
+          OUT,
+          "GSEA",
+          paste0("GO_BP_GSEA_dotplot_", nm, ".pdf")
+        ),
+        paste("GO Biological Process GSEA:", nm)
+      )
+    }
+    
+    
+    # --------------------------------------------------------
+    # D. KEGG GSEA
+    # --------------------------------------------------------
+    
+    kegg_obj <- tryCatch(
+      
+      clusterProfiler::gseKEGG(
+        
+        geneList = entrez_list,
+        
+        organism = "hsa",
+        
+        minGSSize = 10,
+        
+        maxGSSize = 500,
+        
+        pvalueCutoff = 1,
+        
+        pAdjustMethod = "BH",
+        
+        eps = 0,
+        
+        verbose = FALSE
+      ),
+      
+      error = function(e) {
+        message("KEGG GSEA failed: ", e$message)
+        NULL
+      }
+    )
+    
+    gsea_kegg[[nm]] <- kegg_obj
+    
+    if (!is.null(kegg_obj)) {
+      
+      save_enrichment(
+        kegg_obj,
+        file.path(
+          OUT,
+          "GSEA",
+          paste0("KEGG_GSEA_", nm, ".csv")
+        )
+      )
+      
+      save_dotplot(
+        kegg_obj,
+        file.path(
+          OUT,
+          "GSEA",
+          paste0("KEGG_GSEA_dotplot_", nm, ".pdf")
+        ),
+        paste("KEGG GSEA:", nm)
+      )
+    }
+  }
+  
+  
+  # ----------------------------------------------------------
+  # E. GO BP OVER-REPRESENTATION ANALYSIS
+  # ----------------------------------------------------------
+  
+  significant <- df %>%
+    filter(
+      !is.na(padj),
+      padj < 0.05,
+      abs(log2FoldChange) > 0.5,
+      !is.na(entrez_id)
+    )
+  
+  background <- unique(
+    na.omit(df$entrez_id)
+  )
+  
+  foreground <- unique(
+    significant$entrez_id
+  )
+  
+  if (length(foreground) >= 5 &&
+      length(background) >= length(foreground)) {
+    
+    go_ora_obj <- tryCatch(
+      
+      clusterProfiler::enrichGO(
+        
+        gene = foreground,
+        
+        universe = background,
+        
+        OrgDb = org.Hs.eg.db,
+        
+        keyType = "ENTREZID",
+        
+        ont = "BP",
+        
+        pAdjustMethod = "BH",
+        
+        pvalueCutoff = 0.05,
+        
+        qvalueCutoff = 0.20,
+        
+        readable = TRUE
+      ),
+      
+      error = function(e) {
+        message("GO ORA failed: ", e$message)
+        NULL
+      }
+    )
+    
+    ora_go[[nm]] <- go_ora_obj
+    
+    save_enrichment(
+      go_ora_obj,
+      file.path(
+        OUT,
+        "ORA",
+        paste0("GO_BP_ORA_", nm, ".csv")
+      )
+    )
+    
+    save_dotplot(
+      go_ora_obj,
+      file.path(
+        OUT,
+        "ORA",
+        paste0("GO_BP_ORA_dotplot_", nm, ".pdf")
+      ),
+      paste("GO BP over-representation:", nm)
+    )
+    
+    
+    # --------------------------------------------------------
+    # F. KEGG OVER-REPRESENTATION ANALYSIS
+    # --------------------------------------------------------
+    
+    kegg_ora_obj <- tryCatch(
+      
+      clusterProfiler::enrichKEGG(
+        
+        gene = foreground,
+        
+        universe = background,
+        
+        organism = "hsa",
+        
+        pAdjustMethod = "BH",
+        
+        pvalueCutoff = 0.05,
+        
+        qvalueCutoff = 0.20
+      ),
+      
+      error = function(e) {
+        message("KEGG ORA failed: ", e$message)
+        NULL
+      }
+    )
+    
+    ora_kegg[[nm]] <- kegg_ora_obj
+    
+    if (!is.null(kegg_ora_obj)) {
+      
+      kegg_ora_obj <- tryCatch(
+        setReadable(
+          kegg_ora_obj,
+          OrgDb = org.Hs.eg.db,
+          keyType = "ENTREZID"
+        ),
+        error = function(e) kegg_ora_obj
+      )
+      
+      ora_kegg[[nm]] <- kegg_ora_obj
+      
+      save_enrichment(
+        kegg_ora_obj,
+        file.path(
+          OUT,
+          "ORA",
+          paste0("KEGG_ORA_", nm, ".csv")
+        )
+      )
+      
+      save_dotplot(
+        kegg_ora_obj,
+        file.path(
+          OUT,
+          "ORA",
+          paste0("KEGG_ORA_dotplot_", nm, ".pdf")
+        ),
+        paste("KEGG over-representation:", nm)
+      )
+    }
+    
+  } else {
+    
+    message(
+      "Insufficient significant Entrez genes for ORA: ",
+      nm
+    )
+  }
+}
+
+
+# ============================================================
+# 13. SAVE ALL ENRICHMENT OBJECTS
+# ============================================================
+
+saveRDS(
+  gsea_hallmark,
+  file.path(OUT, "GSEA/Hallmark_GSEA_objects.rds")
+)
+
+saveRDS(
+  gsea_metabolism,
+  file.path(OUT, "Metabolism/Metabolism_GSEA_objects.rds")
+)
+
+saveRDS(
+  gsea_cell_cycle,
+  file.path(OUT, "GSEA/CellCycle_GSEA_objects.rds")
+)
+
+saveRDS(
+  gsea_go,
+  file.path(OUT, "GSEA/GO_GSEA_objects.rds")
+)
+
+saveRDS(
+  gsea_kegg,
+  file.path(OUT, "GSEA/KEGG_GSEA_objects.rds")
+)
+
+saveRDS(
+  ora_go,
+  file.path(OUT, "ORA/GO_ORA_objects.rds")
+)
+
+saveRDS(
+  ora_kegg,
+  file.path(OUT, "ORA/KEGG_ORA_objects.rds")
+)
+
+
+# ============================================================
+# 14. GSEA SUMMARY TABLE
+# ============================================================
+
+gsea_summary <- bind_rows(
+  
+  lapply(
+    names(gsea_hallmark),
+    function(nm) {
+      
+      obj <- gsea_hallmark[[nm]]
+      
+      if (is.null(obj)) return(NULL)
+      
+      x <- as.data.frame(obj)
+      
+      if (nrow(x) == 0) return(NULL)
+      
+      x$comparison <- nm
+      
+      x$analysis <- "Hallmark"
+      
+      x
+    }
+  ),
+  
+  lapply(
+    names(gsea_metabolism),
+    function(nm) {
+      
+      obj <- gsea_metabolism[[nm]]
+      
+      if (is.null(obj)) return(NULL)
+      
+      x <- as.data.frame(obj)
+      
+      if (nrow(x) == 0) return(NULL)
+      
+      x$comparison <- nm
+      
+      x$analysis <- "Metabolism"
+      
+      x
+    }
+  ),
+  
+  lapply(
+    names(gsea_cell_cycle),
+    function(nm) {
+      
+      obj <- gsea_cell_cycle[[nm]]
+      
+      if (is.null(obj)) return(NULL)
+      
+      x <- as.data.frame(obj)
+      
+      if (nrow(x) == 0) return(NULL)
+      
+      x$comparison <- nm
+      
+      x$analysis <- "CellCycle"
+      
+      x
+    }
+  )
+)
+
+if (nrow(gsea_summary) > 0) {
+  
+  write.csv(
+    gsea_summary,
+    file.path(
+      OUT,
+      "GSEA/GSEA_combined_summary.csv"
+    ),
+    row.names = FALSE
+  )
+}
+
+
+# ============================================================
+# 15. FINAL PIPELINE REPORT
+# ============================================================
+
+cat("\n")
+cat("================================================\n")
+cat("RNA-seq PIPELINE COMPLETED\n")
+cat("================================================\n")
+
+cat("\nExperimental groups:\n")
+print(table(coldata$condition))
+
+cat("\nDEG comparisons:\n")
+
+for (nm in names(all_res)) {
+  
+  df <- all_res[[nm]]
+  
+  up <- sum(
+    df$padj < 0.05 &
+      df$log2FoldChange > 0.5,
+    na.rm = TRUE
+  )
+  
+  down <- sum(
+    df$padj < 0.05 &
+      df$log2FoldChange < -0.5,
+    na.rm = TRUE
+  )
+  
+  cat(
+    nm,
+    "| Up:", up,
+    "| Down:", down,
+    "\n"
+  )
+}
+
+cat("\nOutput directory:", OUT, "\n")
+
+cat("\nPipeline finished successfully.\n")
